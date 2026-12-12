@@ -981,13 +981,12 @@ class App(ctk.CTk):
 
         try:
             try:
-                # Varias fotos: se leen una tras otra y van a una sola tabla de revisión.
-                candidatos = []
-                for path in paths:
-                    try:
-                        candidatos.extend(ocr_import.extraer_candidatos(path))
-                    finally:
-                        self._borrar_si_es_foto_pendiente(path)
+                # Varias fotos: se leen una tras otra y van a una sola tabla de revisión. Una
+                # foto que falla no tira las demás (ver ocr_import.extraer_varias); las fotos
+                # temporales de la subida por celular se borran a medida que se terminan.
+                resultado = ocr_import.extraer_varias(
+                    paths, despues_de_cada=self._borrar_si_es_foto_pendiente
+                )
             except ocr_import.TesseractNoDisponible as exc:
                 # Python borra `exc` al salir del except (aunque el return ya se haya
                 # ejecutado) — como self.after difiere la lambda, hay que copiar el texto a
@@ -1000,8 +999,18 @@ class App(ctk.CTk):
                 mensaje = str(exc)
                 self._agendar_en_ui(lambda: self._on_ocr_error("Error al procesar la imagen", mensaje))
                 return
+            if not resultado.candidatos and resultado.fallidas:
+                # Ninguna foto se pudo leer: se muestra el motivo (con una sola foto es el de esa).
+                nombre, motivo = resultado.fallidas[0]
+                mensaje = f"{nombre}: {motivo}"
+                if len(resultado.fallidas) > 1:
+                    mensaje += f"\n\n(Y {len(resultado.fallidas) - 1} foto(s) más que tampoco se pudieron leer.)"
+                self._agendar_en_ui(lambda: self._on_ocr_error("Error al procesar la imagen", mensaje))
+                return
             self._agendar_en_ui(
-                lambda: self._on_ocr_listo(candidatos, ocr_import.hubo_fallback_idioma())
+                lambda: self._on_ocr_listo(
+                    resultado.candidatos, resultado.hubo_fallback_idioma, resultado.fallidas
+                )
             )
         finally:
             for path in paths:
@@ -1037,10 +1046,20 @@ class App(ctk.CTk):
             return  # la ventana se cerró mientras el OCR corría en el hilo de fondo
         messagebox.showerror(titulo, mensaje)
 
-    def _on_ocr_listo(self, candidatos, hubo_fallback_idioma: bool):
+    def _on_ocr_listo(self, candidatos, hubo_fallback_idioma: bool, fallidas=()):
         self._ocr_en_progreso = False
         if not self.winfo_exists():
             return  # la ventana se cerró mientras el OCR corría en el hilo de fondo
+
+        if fallidas:
+            detalle = "\n".join(
+                f"- {nombre}: {(motivo.splitlines() or ['error desconocido'])[0]}" for nombre, motivo in fallidas
+            )
+            messagebox.showwarning(
+                "Algunas fotos no se pudieron leer",
+                f"Se leyeron las demás, pero estas fallaron:\n\n{detalle}\n\n"
+                "Podés volver a importar solo esas más tarde.",
+            )
 
         if hubo_fallback_idioma:
             messagebox.showwarning(

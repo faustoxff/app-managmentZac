@@ -6,10 +6,10 @@ un candidato razonable por persona, no un parseo perfecto de la hoja.
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from db import FilaImport
 
@@ -49,6 +49,25 @@ class TesseractNoDisponible(Exception):
 
 
 _ultimo_uso_idioma_default = False  # True si la última extracción tuvo que caer a inglés
+
+
+def _resumen_error(exc: BaseException, limite: int = 400) -> str:
+    """El texto de un error de Tesseract suele venir en varias líneas; lo dejamos en una sola
+    y acotado para poder mostrarlo y guardarlo en el log sin ensuciar nada."""
+    return " ".join(str(exc).split())[:limite]
+
+
+def _registrar(mensaje: str) -> None:
+    """Deja constancia en diagnostico.log. Antes, cuando el idioma español fallaba el error se
+    descartaba sin dejar ningún rastro, y para entender el problema de "no se pudo cargar
+    ningún idioma" hubo que adivinar la causa a distancia. Best-effort: el log nunca debe
+    romper la lectura de una foto."""
+    try:
+        import db
+
+        db._log_diagnostico(mensaje)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def hubo_fallback_idioma() -> bool:
@@ -180,15 +199,20 @@ def _extraer_palabras(img: Image.Image) -> list[_Palabra]:
             img, lang="spa", config=config, output_type=pytesseract.Output.DICT
         )
     except pytesseract.TesseractNotFoundError as exc:
+        _registrar(f"OCR: no se encontró el programa Tesseract: {_resumen_error(exc)}")
         raise TesseractNoDisponible(
             "No se encontró Tesseract-OCR instalado en el sistema.\n\n"
             "Descargalo de https://github.com/UB-Mannheim/tesseract/wiki (instalador para "
             "Windows) y asegurate de agregarlo al PATH durante la instalación."
         ) from exc
-    except Exception:
+    except Exception as exc_spa:
         # lang="spa" puede no estar instalado (o no poder cargarse); reintentamos con el
         # idioma por defecto y dejamos constancia para que la UI pueda avisar.
         _ultimo_uso_idioma_default = True
+        _registrar(
+            "OCR: falló la lectura con español, se prueba con el idioma por defecto: "
+            f"{_resumen_error(exc_spa)}"
+        )
         try:
             data = pytesseract.image_to_data(
                 img, config=config, output_type=pytesseract.Output.DICT
@@ -198,13 +222,17 @@ def _extraer_palabras(img: Image.Image) -> list[_Palabra]:
             # Tesseract-OCR (o su tessdata) está rota o incompleta. Antes esto se dejaba
             # escapar sin capturar y la UI terminaba mostrando la excepción cruda de
             # pytesseract (ej. "(1, 'Error opening data file ...')"), ilegible para alguien
-            # sin conocimientos técnicos.
+            # sin conocimientos técnicos. Ahora el mensaje es claro, pero conserva el
+            # detalle técnico (y queda en el log) para poder diagnosticar la causa real.
+            detalle = _resumen_error(exc)
+            _registrar(f"OCR: tampoco funcionó el idioma por defecto: {detalle}")
             raise TesseractNoDisponible(
                 "No se pudo cargar ningún idioma de reconocimiento de texto (ni español ni "
                 "el idioma por defecto). Puede ser un problema con la instalación de "
                 "Tesseract-OCR: si estás en el .exe empaquetado, probá reinstalarlo desde un "
                 "Release más reciente; si tenés Tesseract instalado aparte, revisá que la "
                 "carpeta \"tessdata\" tenga los archivos de idioma."
+                f"\n\nDetalle técnico: {detalle}"
             ) from exc
 
     palabras = []
@@ -417,3 +445,76 @@ def extraer_candidatos(path: str) -> list[FilaImport]:
         )
 
     return candidatos
+
+
+@dataclass
+class ResultadoLote:
+    candidatos: list[FilaImport] = field(default_factory=list)
+    # (nombre de la foto, motivo): las fotos que no se pudieron leer
+    fallidas: list[tuple[str, str]] = field(default_factory=list)
+    hubo_fallback_idioma: bool = False
+
+
+def extraer_varias(paths, despues_de_cada=None) -> ResultadoLote:
+    """Lee varias fotos una tras otra y junta todo en un único resultado.
+
+    Una foto que falla (archivo roto, formato raro) NO tira abajo el lote: queda en `fallidas`
+    y se siguen leyendo las demás. Antes, con varias fotos, un error en la tercera perdía lo ya
+    leído de la primera y la segunda. La excepción es TesseractNoDisponible: es un problema de
+    la instalación, igual para todas las fotos, así que se corta y se deja subir al llamador.
+
+    `despues_de_cada(path)` se llama al terminar con cada foto (se haya leído bien o no): la app
+    lo usa para borrar las fotos temporales que llegan por la subida desde el celular.
+    """
+    resultado = ResultadoLote()
+    for path in paths:
+        try:
+            resultado.candidatos.extend(extraer_candidatos(path))
+            # El aviso de "se usó inglés" vale para el lote entero, no solo para la última foto.
+            resultado.hubo_fallback_idioma = resultado.hubo_fallback_idioma or hubo_fallback_idioma()
+        except TesseractNoDisponible:
+            raise
+        except Exception as exc:  # noqa: BLE001 - una foto rara no debe perder las demás
+            nombre = Path(path).name
+            _registrar(f"OCR: no se pudo leer la foto '{nombre}': {_resumen_error(exc)}")
+            # Algunas excepciones traen el mensaje vacío (ej. OSError()): sin esto la lista de
+            # fotos fallidas mostraría un motivo en blanco.
+            resultado.fallidas.append((nombre, _resumen_error(exc, limite=200) or type(exc).__name__))
+        finally:
+            if despues_de_cada is not None:
+                despues_de_cada(path)
+    return resultado
+
+
+def autoprueba() -> tuple[bool, str]:
+    """Comprueba de punta a punta que el OCR puede arrancar, usando el MISMO camino que la app:
+    configuración del .exe empaquetado, mismo config y el idioma español. Corre Tesseract de
+    verdad sobre una imagen mínima. No mide la precisión de lectura: solo que Tesseract
+    arranca y puede abrir el idioma español (no alcanza con que caiga en inglés).
+
+    Existe porque las pruebas con un Tesseract simulado NO detectan este tipo de falla: un
+    error de comillas en la ruta de los idiomas dejó el OCR del .exe sin poder leer nada y el
+    build salió "verde". Devuelve (ok, detalle)."""
+    try:
+        pytesseract = _requerir_pytesseract()
+    except TesseractNoDisponible as exc:
+        return False, str(exc)
+
+    img = Image.new("L", (320, 90), 255)
+    ImageDraw.Draw(img).text((12, 30), "PRUEBA 2235551234", fill=0)
+    try:
+        # timeout: si Tesseract se cuelga (ej. falta una DLL y Windows espera una respuesta), la
+        # autoprueba tiene que fallar, no quedarse esperando para siempre.
+        pytesseract.image_to_data(
+            img, lang="spa", config=TESSERACT_CONFIG, output_type=pytesseract.Output.DICT, timeout=60
+        )
+    except pytesseract.TesseractNotFoundError as exc:
+        return False, f"No se encontró el programa Tesseract: {_resumen_error(exc)}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Tesseract no pudo leer con el idioma español: {_resumen_error(exc)}"
+
+    try:
+        idiomas = ", ".join(sorted(pytesseract.get_languages(config="")))
+    except Exception:  # noqa: BLE001 - solo informativo
+        idiomas = "no se pudo consultar"
+    return True, f"Tesseract lee con español. Idiomas disponibles: {idiomas}"

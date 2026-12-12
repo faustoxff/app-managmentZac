@@ -65,6 +65,20 @@ jobs:
           --add-data "C:\Program Files\Tesseract-OCR;tesseract"
           --collect-data customtkinter
           main.py
+      - name: Probar que el OCR del .exe puede leer (arranca Tesseract de verdad)
+        # Las pruebas con un Tesseract simulado NO detectan una instalación de idiomas rota:
+        # ya se publicó un .exe cuyo OCR no podía leer nada y el build salió "verde". Acá se
+        # prueba el .exe de verdad. El timeout evita que, si el .exe muestra un cartel de error,
+        # el job quede colgado horas esperándolo.
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "dist\GestorClientes.exe").Path
+          $salida = Join-Path $env:RUNNER_TEMP "autoprueba_ocr.txt"
+          Remove-Item $salida -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exe -ArgumentList "--autoprueba-ocr", "`"$salida`"" -Wait -PassThru
+          if (Test-Path $salida) { Get-Content $salida } else { Write-Host "(el .exe no escribió ningún resultado)" }
+          if ($p.ExitCode -ne 0) { throw "La autoprueba del OCR falló (código $($p.ExitCode)): este .exe no puede leer fotos." }
       - uses: actions/upload-artifact@v4
         with:
           name: GestorClientes-windows

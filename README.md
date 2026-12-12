@@ -32,6 +32,14 @@ foto" ni "Subida por celular" con ese ejecutable. Ver `.github/workflows/build.y
 (`_configurar_tesseract_embebido`), que detecta automáticamente si está corriendo empaquetado
 y usa ese Tesseract en vez de buscar uno en el sistema.
 
+**Autoprueba del OCR.** `GestorClientes.exe --autoprueba-ocr resultado.txt` corre Tesseract de
+verdad (sin abrir la ventana ni tocar la base de datos), escribe `OK` o `FALLO` + el motivo en
+`resultado.txt` y sale con código 0 o 1. El workflow de GitHub la corre sobre el `.exe` recién
+generado: si el OCR empaquetado no puede leer, **el build falla y no se publica nada** (ya pasó
+una vez que se publicó un `.exe` cuyo OCR no podía abrir ningún idioma). También sirve para
+revisar a mano una PC donde "Importar por foto" falla. Cuando el OCR falla, el motivo técnico
+queda en `diagnostico.log` (Ayuda → Ver log de diagnóstico).
+
 Esto solo aplica al `.exe` ya compilado. Corriendo en modo desarrollo (`python main.py`) sigue
 haciendo falta **Tesseract-OCR** instalado en el sistema (es un programa aparte, no una
 librería de Python):
