@@ -19,8 +19,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Instalar Pillow (lo usan las pruebas del OCR)
-        run: pip install pillow customtkinter
+      - name: Instalar lo que necesitan las pruebas (OCR y ventana principal)
+        run: pip install pillow customtkinter openpyxl
       - name: Pruebas de regresión (estados de clientes y config del OCR)
         run: python -m unittest discover -s tests -v
       - name: La versión del código tiene que coincidir con el tag
