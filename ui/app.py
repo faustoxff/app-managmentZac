@@ -1112,7 +1112,11 @@ class App(ctk.CTk):
         if self.photo_server is not None:
             # ya está activo: reabre el QR por si el usuario cerró el popup sin desactivar
             SubidaCelularPopup(
-                self, self._subida_ip, self._subida_puerto, on_desactivar=self._desactivar_subida_celular
+                self,
+                self._subida_ip,
+                self._subida_puerto,
+                on_desactivar=self._desactivar_subida_celular,
+                estado=self.photo_server.visitas.estado,
             )
             return
 
@@ -1143,19 +1147,24 @@ class App(ctk.CTk):
         self._subida_ip, self._subida_puerto = ip, puerto
         self.subida_btn.configure(text="SUBIDA POR CELULAR (ACTIVA)")
 
-        SubidaCelularPopup(self, ip, puerto, on_desactivar=self._desactivar_subida_celular)
+        SubidaCelularPopup(
+            self, ip, puerto, on_desactivar=self._desactivar_subida_celular, estado=servidor.visitas.estado
+        )
         self._revisar_cola_fotos()
 
     def _asegurar_permiso_firewall(self):
         """En Windows, deja armado el permiso del firewall para que el celular pueda conectarse
         en cualquier WiFi (ver firewall_windows.py). Pregunta una vez por sesión."""
         import firewall_windows
+        import photo_server
 
         if not firewall_windows.aplica() or getattr(self, "_firewall_preguntado", False):
             return
         if firewall_windows.regla_existe():
+            photo_server._registrar("subida por celular: la regla del firewall ya existía")
             return
         self._firewall_preguntado = True
+        photo_server._registrar("subida por celular: falta la regla del firewall, se le pregunta al usuario")
         if not messagebox.askyesno(
             "Permiso de Windows",
             "Para que el celular pueda conectarse en cualquier WiFi (no solo en el del "
@@ -1164,7 +1173,10 @@ class App(ctk.CTk):
             "Se hace una sola vez.\n\n¿Configurarlo ahora?",
         ):
             return
-        if not firewall_windows.configurar():
+        if firewall_windows.configurar():
+            photo_server._registrar("subida por celular: regla del firewall creada")
+        else:
+            photo_server._registrar("subida por celular: la regla del firewall NO se creó (cancelado o falló)")
             messagebox.showwarning(
                 "Sin permiso del firewall",
                 "No se pudo configurar el permiso (¿se canceló el cartel de Windows?).\n\n"
