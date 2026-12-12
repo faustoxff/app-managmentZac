@@ -53,6 +53,15 @@ class ActualizacionPopup(tk.Toplevel):
             "No se pudo comprobar si hay una actualización.\n"
             "Revisá tu conexión a internet e intentá de nuevo más tarde."
         )
+        if "rate limit" in detalle.lower():
+            # El problema no es la conexión del usuario: GitHub limita las consultas por red.
+            import updater  # ya está cargado (la búsqueda falló desde ahí); se importa acá, como en el resto del archivo
+
+            texto = (
+                "GitHub bloqueó por un rato las consultas desde esta red.\n"
+                "Probá de nuevo en una hora, o descargá la versión nueva a mano desde:\n"
+                f"https://github.com/{updater.REPO}/releases/latest"
+            )
         if detalle:
             # Detalle técnico del error real (timeout, DNS, certificado SSL, etc.) — antes se
             # descartaba y este mensaje era siempre igual, sin importar la causa real, lo cual

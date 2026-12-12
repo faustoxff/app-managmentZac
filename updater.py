@@ -4,11 +4,13 @@ mientras sigue corriendo — por eso el reemplazo lo hace un proceso aparte, des
 app se cierra sola)."""
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +19,9 @@ import certifi
 import version
 
 REPO = "faustoxff/app-managmentZac"
-API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+WEB_BASE = "https://github.com"
+API_BASE = "https://api.github.com"
+NOMBRE_EXE = "GestorClientes.exe"  # el único archivo que publica el workflow de GitHub
 TIMEOUT = 10
 
 # En vez de confiar en el almacén de certificados del sistema operativo (falla con
@@ -56,13 +60,60 @@ def _version_a_tupla(v: str) -> tuple[int, ...]:
     return tuple(partes) or (0,)
 
 
-def verificar_actualizacion() -> ActualizacionDisponible | None:
-    """Devuelve la actualización disponible, o None si ya está al día. Lanza
-    NoSePudoComprobar si la consulta en sí falló (sin internet, GitHub caído, el repo no tiene
-    releases todavía, etc.) — nunca deja que un error de red se confunda con "ya estás al
-    día"."""
+class _WebNoDisponible(Exception):
+    """La consulta por la web de GitHub no dio una respuesta usable: se prueba con la API."""
+
+
+class _SinRedireccion(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # no seguirla: interesa a dónde apunta, no el contenido de la página
+
+
+def _primera_respuesta(url: str) -> tuple[int, str]:
+    """HEAD sin seguir redirecciones: devuelve (código, Location)."""
+    opener = urllib.request.build_opener(
+        _SinRedireccion, urllib.request.HTTPSHandler(context=_SSL_CONTEXT)
+    )
     try:
-        req = urllib.request.Request(API_URL, headers={"Accept": "application/vnd.github+json"})
+        with opener.open(urllib.request.Request(url, method="HEAD"), timeout=TIMEOUT) as resp:
+            return resp.status, resp.headers.get("Location", "")
+    except urllib.error.HTTPError as exc:  # las redirecciones (302) y el 404 llegan por acá
+        return exc.code, (exc.headers.get("Location", "") if exc.headers else "")
+
+
+def _verificar_por_web() -> ActualizacionDisponible | None:
+    """Pregunta cuál es la última versión SIN usar la API de GitHub: `releases/latest` redirige
+    a `releases/tag/<versión>`. La API sin autenticar permite 60 consultas por hora POR IP, y
+    en una red con la IP compartida (muy común con los proveedores de internet de acá) se
+    agota sola y el chequeo fallaba con "HTTP Error 403: rate limit exceeded", dejando al
+    usuario sin poder actualizar. Estas páginas no tienen ese límite."""
+    try:
+        codigo, destino = _primera_respuesta(f"{WEB_BASE}/{REPO}/releases/latest")
+        m = re.search(r"/releases/tag/([^/?#]+)$", destino) if 300 <= codigo < 400 else None
+        if not m:
+            raise ValueError(f"respuesta inesperada de GitHub (código {codigo})")
+        tag = urllib.parse.unquote(m.group(1))
+        if _version_a_tupla(tag) <= _version_a_tupla(version.__version__):
+            return None
+
+        url = f"{WEB_BASE}/{REPO}/releases/download/{urllib.parse.quote(tag)}/{NOMBRE_EXE}"
+        codigo, _ = _primera_respuesta(url)
+        if 300 <= codigo < 400:
+            # El tamaño no se conoce acá: la descarga lo toma del Content-Length del servidor.
+            return ActualizacionDisponible(version_nueva=tag, url_descarga=url, tamano=0)
+        if codigo == 404:
+            return None  # la release existe pero todavía no tiene el .exe (se está subiendo)
+        raise ValueError(f"respuesta inesperada al buscar el .exe (código {codigo})")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise _WebNoDisponible(str(exc)) from exc
+
+
+def _verificar_por_api() -> ActualizacionDisponible | None:
+    try:
+        req = urllib.request.Request(
+            f"{API_BASE}/repos/{REPO}/releases/latest",
+            headers={"Accept": "application/vnd.github+json"},
+        )
         with urllib.request.urlopen(req, timeout=TIMEOUT, context=_SSL_CONTEXT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
@@ -83,6 +134,22 @@ def verificar_actualizacion() -> ActualizacionDisponible | None:
         url_descarga=exe_asset["browser_download_url"],
         tamano=exe_asset.get("size", 0),
     )
+
+
+def verificar_actualizacion() -> ActualizacionDisponible | None:
+    """Devuelve la actualización disponible, o None si ya está al día. Lanza
+    NoSePudoComprobar si la consulta en sí falló (sin internet, GitHub caído, etc.) — nunca
+    deja que un error de red se confunda con "ya estás al día".
+
+    Primero consulta por la web de GitHub (sin el límite de la API); si eso no da una
+    respuesta usable, prueba con la API."""
+    try:
+        return _verificar_por_web()
+    except _WebNoDisponible as web:
+        try:
+            return _verificar_por_api()
+        except NoSePudoComprobar as api:
+            raise NoSePudoComprobar(f"{api} (la consulta por la web también falló: {web})") from api
 
 
 def descargar_actualizacion(url: str, tamano_esperado: int, progreso_callback=None) -> Path:
