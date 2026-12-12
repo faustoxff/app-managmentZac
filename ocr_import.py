@@ -41,6 +41,12 @@ MAX_PALABRAS_POR_TELEFONO = 3  # cuántos tokens consecutivos se combinan como c
 UMBRAL_CONFIANZA_PARA_REFINAR = 70  # 0-100: por debajo de esto, vale la pena intentar el
 # recorte+whitelist; por encima, la pasada general ya viene bien y no conviene arriesgarla.
 LADO_OCR = 2000  # lado largo (px) al que se agranda la foto antes de leerla
+# Orientación: si la foto, tal como está, ya da al menos esta cantidad de palabras leídas con
+# seguridad, se la considera derecha y no se prueba nada más (el caso normal, sin costo extra).
+LADO_ORIENTACION = 1400  # tamaño de la copia chica que se usa para probar las orientaciones
+PALABRAS_SEGURAS_DERECHA = 20
+PALABRAS_SEGURAS_MIN_GIRO = 8  # para girar, la orientación nueva tiene que leer al menos esto...
+FACTOR_MEJORA_GIRO = 2  # ...y al menos el doble que la foto tal como vino
 UMBRAL_CONFIANZA_AVISO = 60  # por debajo de esto, la fila se marca para revisión en la UI
 
 
@@ -110,9 +116,72 @@ def _requerir_pytesseract():
     return pytesseract
 
 
+def _aplicar_orientacion_exif(img: Image.Image) -> Image.Image:
+    """Los celulares guardan la foto con los píxeles "de costado" y una etiqueta EXIF que dice
+    cuánto hay que girarla; los visores de fotos la respetan y por eso la foto "se ve derecha",
+    pero PIL no la aplica solo. Sin esto el OCR leía la planilla de costado y devolvía basura
+    ("IS IS", "ES SS"...), tanto por la subida por celular como con fotos elegidas a mano."""
+    try:
+        etiqueta = img.getexif().get(0x0112)
+        derecha = ImageOps.exif_transpose(img)
+    except Exception:  # noqa: BLE001 - EXIF roto: seguimos con la imagen como vino
+        return img
+    if etiqueta not in (None, 1):
+        _registrar(f"OCR: se aplicó la orientación EXIF de la foto ({etiqueta})")
+    return derecha
+
+
+def _palabras_seguras(pytesseract, img: Image.Image) -> int:
+    """Cuántas palabras de 3 letras o más lee Tesseract con confianza >= 70: una página derecha
+    da decenas; de costado casi ninguna (en una planilla real: 64 derecha, 0-1 de costado, 9 al
+    revés)."""
+    data = pytesseract.image_to_data(
+        img, lang="spa", config=TESSERACT_CONFIG, output_type=pytesseract.Output.DICT, timeout=30
+    )
+    n = 0
+    for texto, conf in zip(data.get("text", []), data.get("conf", [])):
+        try:
+            seguro = float(conf) >= 70
+        except (ValueError, TypeError):
+            continue
+        if seguro and sum(c.isalpha() for c in (texto or "")) >= 3:
+            n += 1
+    return n
+
+
+def _enderezar_pagina(img: Image.Image) -> Image.Image:
+    """Si la foto quedó girada 90/180/270° (sin etiqueta EXIF que lo diga, o con una que se
+    perdió), la endereza: prueba las orientaciones sobre una copia chica y se queda con la que
+    lee más palabras seguras. Si la foto ya se lee bien (lo normal) no prueba nada más. Es
+    conservador: sólo gira si la mejora es clara, y ante cualquier error deja la foto como está
+    (el error de verdad, si lo hay, lo va a mostrar la lectura principal)."""
+    try:
+        pytesseract = _requerir_pytesseract()
+        mini = img.copy()
+        mini.thumbnail((LADO_ORIENTACION, LADO_ORIENTACION))
+        actual = _palabras_seguras(pytesseract, mini)
+        if actual >= PALABRAS_SEGURAS_DERECHA:
+            return img
+        mejor, grados = actual, 0
+        for g in (90, 180, 270):
+            puntos = _palabras_seguras(pytesseract, mini.rotate(g, expand=True, fillcolor=255))
+            if puntos > mejor:
+                mejor, grados = puntos, g
+        if grados and mejor >= max(PALABRAS_SEGURAS_MIN_GIRO, FACTOR_MEJORA_GIRO * actual):
+            _registrar(
+                f"OCR: la foto estaba girada, se enderezó {grados}° "
+                f"(palabras seguras: {actual} -> {mejor})"
+            )
+            return img.rotate(grados, expand=True, fillcolor=255)
+    except Exception:  # noqa: BLE001
+        pass
+    return img
+
+
 def preprocesar_imagen(path: str) -> Image.Image:
-    img = Image.open(path).convert("L")  # escala de grises
+    img = _aplicar_orientacion_exif(Image.open(path)).convert("L")  # escala de grises
     img = ImageOps.autocontrast(img)
+    img = _enderezar_pagina(img)
     # Enderezar ANTES de agrandar: medido contra fotos reales de planillas
     # (scripts/ocr_benchmark.py), este orden y agrandar a 2000 px de lado largo leyeron 42 de
     # 104 pacientes contra 29 del preprocesado anterior (1600 px, enderezar después), y con
